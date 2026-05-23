@@ -30,6 +30,8 @@ pub enum Commands {
     History(HistoryArgs),
     Export(ExportArgs),
     Compare(CompareArgs),
+    Baseline(BaselineArgs),
+    Trend(TrendArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -102,6 +104,10 @@ pub struct RunArgs {
     #[command(flatten)]
     pub probe: SharedProbeArgs,
     #[arg(long)]
+    pub baseline: Option<String>,
+    #[command(flatten)]
+    pub thresholds: BaselineThresholdArgs,
+    #[arg(long)]
     pub json: bool,
 }
 
@@ -145,6 +151,77 @@ pub struct CompareArgs {
     pub previous_id: Option<String>,
     #[arg(long)]
     pub current_id: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BaselineArgs {
+    #[command(subcommand)]
+    pub command: BaselineCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum BaselineCommands {
+    Set(BaselineSetArgs),
+    List(BaselineListArgs),
+    Check(BaselineCheckArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BaselineSetArgs {
+    #[arg(short, long)]
+    pub name: String,
+    #[arg(short, long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub run_id: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BaselineListArgs {
+    #[arg(short, long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BaselineCheckArgs {
+    #[arg(short, long)]
+    pub name: String,
+    #[arg(short, long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub run_id: Option<String>,
+    #[command(flatten)]
+    pub thresholds: BaselineThresholdArgs,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BaselineThresholdArgs {
+    #[arg(long, default_value_t = 20.0)]
+    pub max_ping_regression_ms: f64,
+    #[arg(long, default_value_t = 2.0)]
+    pub max_packet_loss_regression_pct: f64,
+    #[arg(long, default_value_t = 20.0)]
+    pub max_dns_regression_ms: f64,
+    #[arg(long, default_value_t = 25.0)]
+    pub max_download_regression_pct: f64,
+    #[arg(long, default_value_t = 25.0)]
+    pub max_upload_regression_pct: f64,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct TrendArgs {
+    #[arg(short, long)]
+    pub target: String,
+    #[arg(short, long, default_value_t = DEFAULT_HISTORY_LIMIT)]
+    pub limit: usize,
     #[arg(long)]
     pub json: bool,
 }
