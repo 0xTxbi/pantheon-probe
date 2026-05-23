@@ -6,13 +6,15 @@ mod version;
 
 use anyhow::Result;
 use clap::Parser;
-use cli::{Cli, Commands, CompareArgs, ExportFormat};
+use cli::{BaselineArgs, BaselineCommands, Cli, Commands, CompareArgs, ExportFormat, TrendArgs};
 use probe::{format_provider_catalog, format_report, provider_catalog, run_probe_suite};
 use serde::Serialize;
 use storage::{
-    compare_latest_runs, compare_reports, compare_run_ids, export_runs_csv, export_runs_json,
-    format_compared_runs, format_comparison, format_history, latest_run, list_runs, save_run,
-    ComparedRuns, RunComparison, StoredRun,
+    compare_latest_runs, compare_reports, compare_run_ids, evaluate_baseline, export_runs_csv,
+    export_runs_json, format_baseline_evaluation, format_baselines, format_compared_runs,
+    format_comparison, format_history, format_trend, get_baseline, get_run, latest_run,
+    list_baselines, list_runs, save_baseline, save_run, summarize_trend, BaselineEvaluation,
+    BaselineThresholds, ComparedRuns, RunComparison, StoredRun, TrendSummary,
 };
 
 #[tokio::main]
@@ -74,6 +76,12 @@ async fn main() -> Result<()> {
                 println!("{}", format_compared_runs(&output.compared_runs));
             }
         }
+        Commands::Baseline(args) => {
+            print_baseline_output(build_baseline_output(args)?)?;
+        }
+        Commands::Trend(args) => {
+            print_trend_output(build_trend_output(args)?)?;
+        }
     }
 
     Ok(())
@@ -96,6 +104,26 @@ async fn run_and_store(options: probe::ProbeOptions) -> Result<RunOutput> {
 
 struct CompareCommandOutput {
     compared_runs: ComparedRuns,
+    json: bool,
+}
+
+enum BaselineCommandOutput {
+    Set {
+        baseline: storage::Baseline,
+        json: bool,
+    },
+    List {
+        baselines: Vec<storage::Baseline>,
+        json: bool,
+    },
+    Check {
+        evaluation: BaselineEvaluation,
+        json: bool,
+    },
+}
+
+struct TrendCommandOutput {
+    summary: TrendSummary,
     json: bool,
 }
 
@@ -122,6 +150,115 @@ fn build_compare_output(args: CompareArgs) -> Result<CompareCommandOutput> {
         compared_runs,
         json: args.json,
     })
+}
+
+fn build_baseline_output(args: BaselineArgs) -> Result<BaselineCommandOutput> {
+    match args.command {
+        BaselineCommands::Set(args) => {
+            let run = match (args.target, args.run_id) {
+                (Some(target), None) => latest_run(&target)?
+                    .ok_or_else(|| anyhow::anyhow!("no saved runs found for target {target}"))?,
+                (None, Some(run_id)) => get_run(&run_id)?
+                    .ok_or_else(|| anyhow::anyhow!("failed to find saved run for id {run_id}"))?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("use either --target or --run-id when setting a baseline")
+                }
+                (None, None) => {
+                    anyhow::bail!("provide --target or --run-id when setting a baseline")
+                }
+            };
+            let baseline = save_baseline(&args.name, &run)?;
+
+            Ok(BaselineCommandOutput::Set {
+                baseline,
+                json: args.json,
+            })
+        }
+        BaselineCommands::List(args) => Ok(BaselineCommandOutput::List {
+            baselines: list_baselines(args.target.as_deref())?,
+            json: args.json,
+        }),
+        BaselineCommands::Check(args) => {
+            let baseline = get_baseline(&args.name)?
+                .ok_or_else(|| anyhow::anyhow!("failed to find baseline {}", args.name))?;
+            let current = match (args.target, args.run_id) {
+                (Some(target), None) => latest_run(&target)?
+                    .ok_or_else(|| anyhow::anyhow!("no saved runs found for target {target}"))?,
+                (None, Some(run_id)) => get_run(&run_id)?
+                    .ok_or_else(|| anyhow::anyhow!("failed to find saved run for id {run_id}"))?,
+                (None, None) => latest_run(&baseline.target)?.ok_or_else(|| {
+                    anyhow::anyhow!("no saved runs found for target {}", baseline.target)
+                })?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("use either --target or --run-id when checking a baseline")
+                }
+            };
+            let thresholds = BaselineThresholds {
+                max_ping_regression_ms: args.max_ping_regression_ms,
+                max_packet_loss_regression_pct: args.max_packet_loss_regression_pct,
+                max_dns_regression_ms: args.max_dns_regression_ms,
+                max_download_regression_pct: args.max_download_regression_pct,
+                max_upload_regression_pct: args.max_upload_regression_pct,
+            };
+
+            Ok(BaselineCommandOutput::Check {
+                evaluation: evaluate_baseline(baseline, current, thresholds),
+                json: args.json,
+            })
+        }
+    }
+}
+
+fn build_trend_output(args: TrendArgs) -> Result<TrendCommandOutput> {
+    let summary = summarize_trend(&args.target, args.limit)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "need at least two saved runs for target {} to summarize trend",
+            args.target
+        )
+    })?;
+
+    Ok(TrendCommandOutput {
+        summary,
+        json: args.json,
+    })
+}
+
+fn print_baseline_output(output: BaselineCommandOutput) -> Result<()> {
+    match output {
+        BaselineCommandOutput::Set { baseline, json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&baseline)?);
+            } else {
+                println!("Saved baseline: {} ({})", baseline.name, baseline.run_id);
+            }
+        }
+        BaselineCommandOutput::List { baselines, json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&baselines)?);
+            } else {
+                println!("{}", format_baselines(&baselines));
+            }
+        }
+        BaselineCommandOutput::Check { evaluation, json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&evaluation)?);
+            } else {
+                println!("{}", format_baseline_evaluation(&evaluation));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn print_trend_output(output: TrendCommandOutput) -> Result<()> {
+    if output.json {
+        println!("{}", serde_json::to_string_pretty(&output.summary)?);
+    } else {
+        println!("{}", format_trend(&output.summary));
+    }
+
+    Ok(())
 }
 
 fn print_output(output: &Result<RunOutput, anyhow::Error>, json: bool) -> Result<()> {
