@@ -83,6 +83,30 @@ Compare two specific saved runs:
 pantheon-probe compare --previous-id 1777210123095-1-1-1-1 --current-id 1777210223714-1-1-1-1
 ```
 
+Save the latest run for a target as a named baseline:
+
+```sh
+pantheon-probe baseline set --name home --target 1.1.1.1
+```
+
+Check the latest run against that baseline:
+
+```sh
+pantheon-probe baseline check --name home
+```
+
+Run a fresh probe and immediately check it against a baseline:
+
+```sh
+pantheon-probe run -t 1.1.1.1 --baseline home
+```
+
+Summarize whether recent runs are improving or degrading:
+
+```sh
+pantheon-probe trend -t 1.1.1.1 --limit 10
+```
+
 Use JSON output for automation:
 
 ```sh
@@ -111,6 +135,7 @@ pantheon-probe run -t example.com \
 ## Storage
 
 PantheonProbe saves probe runs under `~/.pantheon-probe/runs` by default.
+Named baselines are saved under `~/.pantheon-probe/baselines`.
 
 To override the storage location:
 
@@ -126,6 +151,10 @@ PANTHEON_PROBE_HOME=/path/to/data pantheon-probe history
 - `bandwidth`: profile-driven HTTP download and upload runs with endpoint
   health checks, provider-aware sizing, selected-endpoint metadata, and
   aggregate stats
+- `baseline`: named saved-run snapshots with threshold checks for latency,
+  packet loss, DNS, download, and upload regressions
+- `trend`: recent-run interpretation for improving, stable, degrading, or mixed
+  connection behavior
 
 ## Notes
 
