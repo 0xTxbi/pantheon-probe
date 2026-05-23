@@ -973,8 +973,10 @@ fn csv_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_run_id, compare_reports, csv_escape, export_runs_csv, format_compared_runs,
-        format_history, sanitize_target, ComparedRuns, StoredRun,
+        build_run_id, compare_reports, csv_escape, evaluate_baseline, export_runs_csv,
+        format_baseline_evaluation, format_baselines, format_compared_runs, format_history,
+        percent_change, sanitize_target, trend_verdict, Baseline, BaselineThresholds, ComparedRuns,
+        StoredRun, ThresholdStatus, TrendVerdict,
     };
     use crate::probe::{
         BandwidthProviderPreset, BandwidthSummary, DnsSummary, MeasurementProfile, MetricStats,
@@ -1040,6 +1042,90 @@ mod tests {
         let formatted = format_compared_runs(&compared_runs);
         assert!(formatted.contains("Current run: 2-example-com"));
         assert!(formatted.contains("Previous run: 1-example-com"));
+    }
+
+    #[test]
+    fn evaluates_baseline_thresholds() {
+        let baseline_run = fixture_run(1);
+        let mut current = fixture_run(2);
+        if let Some(ping) = current.report.ping.value.as_mut() {
+            ping.avg_ms = Some(40.0);
+        }
+        if let Some(bandwidth) = current.report.bandwidth.value.as_mut() {
+            bandwidth.download_mbps = 25.0;
+        }
+        let baseline = Baseline {
+            name: "home".to_string(),
+            target: baseline_run.target.clone(),
+            run_id: baseline_run.id.clone(),
+            created_at_unix_ms: baseline_run.report.created_at_unix_ms,
+            report: baseline_run.report,
+        };
+
+        let evaluation = evaluate_baseline(
+            baseline,
+            current,
+            BaselineThresholds {
+                max_ping_regression_ms: 20.0,
+                max_packet_loss_regression_pct: 2.0,
+                max_dns_regression_ms: 20.0,
+                max_download_regression_pct: 25.0,
+                max_upload_regression_pct: 25.0,
+            },
+        );
+
+        assert!(!evaluation.passed);
+        assert!(evaluation
+            .checks
+            .iter()
+            .any(|check| check.metric == "ping avg" && check.status == ThresholdStatus::Fail));
+        assert!(evaluation
+            .checks
+            .iter()
+            .any(|check| check.metric == "download" && check.status == ThresholdStatus::Fail));
+    }
+
+    #[test]
+    fn formats_baseline_outputs() {
+        let run = fixture_run(42);
+        let baseline = Baseline {
+            name: "office".to_string(),
+            target: run.target.clone(),
+            run_id: run.id.clone(),
+            created_at_unix_ms: run.report.created_at_unix_ms,
+            report: run.report.clone(),
+        };
+        let baselines = vec![baseline.clone()];
+        let evaluation = evaluate_baseline(
+            baseline,
+            run,
+            BaselineThresholds {
+                max_ping_regression_ms: 20.0,
+                max_packet_loss_regression_pct: 2.0,
+                max_dns_regression_ms: 20.0,
+                max_download_regression_pct: 25.0,
+                max_upload_regression_pct: 25.0,
+            },
+        );
+
+        assert!(format_baselines(&baselines).contains("office | target: example.com"));
+        assert!(format_baseline_evaluation(&evaluation).contains("Baseline check: pass"));
+    }
+
+    #[test]
+    fn summarizes_trend_verdicts() {
+        let previous = fixture_run(1).report;
+        let mut current = fixture_run(2).report;
+        if let Some(ping) = current.ping.value.as_mut() {
+            ping.avg_ms = Some(35.0);
+        }
+        let comparison = compare_reports(&previous, &current);
+
+        assert_eq!(
+            trend_verdict(&comparison, Some(-20.0), Some(-20.0)),
+            TrendVerdict::Degrading
+        );
+        assert_eq!(percent_change(Some(50.0), Some(75.0)), Some(50.0));
     }
 
     fn fixture_run(created_at_unix_ms: u128) -> StoredRun {
