@@ -2,11 +2,22 @@ name: Network Smoke
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Target host or IP for the network smoke test
+        required: false
+        default: 1.1.1.1
+      timeout_seconds:
+        description: Timeout for each probe command
+        required: false
+        default: "120"
   schedule:
     - cron: "0 6 * * 1"
 
 env:
   CARGO_TERM_COLOR: always
+  SMOKE_TARGET: ${{ github.event.inputs.target || '1.1.1.1' }}
+  SMOKE_TIMEOUT_SECONDS: ${{ github.event.inputs.timeout_seconds || '120' }}
 
 jobs:
   smoke:
@@ -31,4 +42,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout 90s cargo run --locked -- run -t 1.1.1.1 --bandwidth-runs 1 --download-streams 1 --upload-streams 1 --upload-size-bytes 100000
+          export PANTHEON_PROBE_HOME="$RUNNER_TEMP/pantheon-probe-smoke"
+          probe_args=(
+            -t "$SMOKE_TARGET"
+            --profile quick
+            --bandwidth-runs 1
+            --bandwidth-warmup-runs 0
+            --download-streams 1
+            --upload-streams 1
+            --download-size-bytes 100000
+            --upload-size-bytes 100000
+            --max-download-size-bytes 100000
+            --max-upload-size-bytes 100000
+            --target-transfer-duration-ms 500
+            --transfer-attempts 2
+            --transfer-timeout-seconds 30
+          )
+
+          timeout "${SMOKE_TIMEOUT_SECONDS}s" cargo run --locked -- run "${probe_args[@]}"
+          timeout "${SMOKE_TIMEOUT_SECONDS}s" cargo run --locked -- baseline set --name smoke --target "$SMOKE_TARGET"
+          timeout "${SMOKE_TIMEOUT_SECONDS}s" cargo run --locked -- run "${probe_args[@]}" --baseline smoke
+          cargo run --locked -- baseline check --name smoke
+          cargo run --locked -- trend --target "$SMOKE_TARGET" --limit 2
