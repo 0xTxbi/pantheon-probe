@@ -134,7 +134,7 @@ struct CompareCommandOutput {
 
 enum BaselineCommandOutput {
     Set {
-        baseline: storage::Baseline,
+        baseline: Box<storage::Baseline>,
         json: bool,
     },
     List {
@@ -142,7 +142,7 @@ enum BaselineCommandOutput {
         json: bool,
     },
     Check {
-        evaluation: BaselineEvaluation,
+        evaluation: Box<BaselineEvaluation>,
         json: bool,
     },
 }
@@ -195,7 +195,7 @@ fn build_baseline_output(args: BaselineArgs) -> Result<BaselineCommandOutput> {
             let baseline = save_baseline(&args.name, &run)?;
 
             Ok(BaselineCommandOutput::Set {
-                baseline,
+                baseline: Box::new(baseline),
                 json: args.json,
             })
         }
@@ -227,7 +227,7 @@ fn build_baseline_output(args: BaselineArgs) -> Result<BaselineCommandOutput> {
             };
 
             Ok(BaselineCommandOutput::Check {
-                evaluation: evaluate_baseline(baseline, current, thresholds),
+                evaluation: Box::new(evaluate_baseline(baseline, current, thresholds)),
                 json: args.json,
             })
         }

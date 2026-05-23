@@ -584,11 +584,12 @@ pub fn format_baseline_evaluation(evaluation: &BaselineEvaluation) -> String {
 
     lines.extend(evaluation.checks.iter().map(|check| {
         format!(
-            "  {}: {} (delta {}, threshold {})",
+            "  {}: {} (delta {}, threshold {:.2} {})",
             check.metric,
             format_threshold_status(check.status),
             format_signed(check.delta, &check.unit),
-            format!("{:.2} {}", check.threshold, check.unit)
+            check.threshold,
+            check.unit
         )
     }));
 
