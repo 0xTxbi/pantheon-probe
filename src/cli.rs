@@ -242,4 +242,6 @@ pub struct TuiArgs {
     pub probe: SharedProbeArgs,
     #[arg(short, long, default_value_t = DEFAULT_INTERVAL_SECONDS)]
     pub interval: u64,
+    #[arg(long)]
+    pub smoke: bool,
 }

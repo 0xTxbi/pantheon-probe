@@ -50,7 +50,12 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Tui(args) => {
-            tui::run_tui(args.probe.to_probe_options()?, args.interval).await?;
+            let options = args.probe.to_probe_options()?;
+            if args.smoke {
+                println!("{}", tui::smoke_tui(&options, args.interval)?);
+            } else {
+                tui::run_tui(options, args.interval).await?;
+            }
         }
         Commands::Providers(args) => {
             let providers = provider_catalog();
