@@ -76,6 +76,17 @@ pub async fn run_tui(options: ProbeOptions, interval_seconds: u64) -> Result<()>
     }
 }
 
+pub fn smoke_tui(options: &ProbeOptions, interval_seconds: u64) -> Result<String> {
+    let state = TuiState::new(options.target.clone(), interval_seconds);
+    let snapshot = format_tui_snapshot(&state);
+
+    if !snapshot.contains("Starting PantheonProbe TUI") {
+        anyhow::bail!("tui smoke snapshot did not include startup status");
+    }
+
+    Ok(snapshot)
+}
+
 struct TuiState {
     target: String,
     interval_seconds: u64,
@@ -85,6 +96,18 @@ struct TuiState {
     comparison: Option<RunComparison>,
     history: Vec<StoredRun>,
     error: Option<String>,
+}
+
+fn format_tui_snapshot(state: &TuiState) -> String {
+    [
+        version::short_banner(&state.target),
+        format!(
+            "Refresh every {}s | completed runs: {}",
+            state.interval_seconds, state.refresh_count
+        ),
+        state.status.clone(),
+    ]
+    .join("\n")
 }
 
 impl TuiState {

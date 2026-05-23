@@ -80,6 +80,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked --all-targets
 
+      - name: Run TUI startup smoke
+        run: cargo run --locked -- tui -t 1.1.1.1 --smoke
+
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
