@@ -104,6 +104,10 @@ pub struct RunArgs {
     #[command(flatten)]
     pub probe: SharedProbeArgs,
     #[arg(long)]
+    pub baseline: Option<String>,
+    #[command(flatten)]
+    pub thresholds: BaselineThresholdArgs,
+    #[arg(long)]
     pub json: bool,
 }
 
@@ -192,6 +196,14 @@ pub struct BaselineCheckArgs {
     pub target: Option<String>,
     #[arg(long)]
     pub run_id: Option<String>,
+    #[command(flatten)]
+    pub thresholds: BaselineThresholdArgs,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BaselineThresholdArgs {
     #[arg(long, default_value_t = 20.0)]
     pub max_ping_regression_ms: f64,
     #[arg(long, default_value_t = 2.0)]
@@ -202,8 +214,6 @@ pub struct BaselineCheckArgs {
     pub max_download_regression_pct: f64,
     #[arg(long, default_value_t = 25.0)]
     pub max_upload_regression_pct: f64,
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]

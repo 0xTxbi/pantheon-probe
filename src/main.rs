@@ -6,7 +6,10 @@ mod version;
 
 use anyhow::Result;
 use clap::Parser;
-use cli::{BaselineArgs, BaselineCommands, Cli, Commands, CompareArgs, ExportFormat, TrendArgs};
+use cli::{
+    BaselineArgs, BaselineCommands, BaselineThresholdArgs, Cli, Commands, CompareArgs,
+    ExportFormat, TrendArgs,
+};
 use probe::{format_provider_catalog, format_report, provider_catalog, run_probe_suite};
 use serde::Serialize;
 use storage::{
@@ -23,7 +26,12 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Run(args) => {
-            let output = run_and_store(args.probe.to_probe_options()?).await;
+            let output = run_and_store(
+                args.probe.to_probe_options()?,
+                args.baseline.as_deref(),
+                thresholds_from_args(&args.thresholds),
+            )
+            .await;
             print_output(&output, args.json)?;
         }
         Commands::Watch(args) => {
@@ -31,7 +39,7 @@ async fn main() -> Result<()> {
             let mut run_number = 1_u64;
 
             loop {
-                let output = run_and_store(probe_options.clone()).await;
+                let output = run_and_store(probe_options.clone(), None, default_thresholds()).await;
                 println!(
                     "{} run #{run_number}\n",
                     version::short_banner(&probe_options.target)
@@ -91,15 +99,32 @@ async fn main() -> Result<()> {
 struct RunOutput {
     run: StoredRun,
     comparison: Option<RunComparison>,
+    baseline_evaluation: Option<BaselineEvaluation>,
 }
 
-async fn run_and_store(options: probe::ProbeOptions) -> Result<RunOutput> {
+async fn run_and_store(
+    options: probe::ProbeOptions,
+    baseline_name: Option<&str>,
+    thresholds: BaselineThresholds,
+) -> Result<RunOutput> {
     let previous = latest_run(&options.target)?;
     let report = run_probe_suite(&options).await?;
     let run = save_run(&report)?;
     let comparison = previous.map(|previous| compare_reports(&previous.report, &report));
+    let baseline_evaluation = match baseline_name {
+        Some(name) => {
+            let baseline = get_baseline(name)?
+                .ok_or_else(|| anyhow::anyhow!("failed to find baseline {name}"))?;
+            Some(evaluate_baseline(baseline, run.clone(), thresholds))
+        }
+        None => None,
+    };
 
-    Ok(RunOutput { run, comparison })
+    Ok(RunOutput {
+        run,
+        comparison,
+        baseline_evaluation,
+    })
 }
 
 struct CompareCommandOutput {
@@ -194,11 +219,11 @@ fn build_baseline_output(args: BaselineArgs) -> Result<BaselineCommandOutput> {
                 }
             };
             let thresholds = BaselineThresholds {
-                max_ping_regression_ms: args.max_ping_regression_ms,
-                max_packet_loss_regression_pct: args.max_packet_loss_regression_pct,
-                max_dns_regression_ms: args.max_dns_regression_ms,
-                max_download_regression_pct: args.max_download_regression_pct,
-                max_upload_regression_pct: args.max_upload_regression_pct,
+                max_ping_regression_ms: args.thresholds.max_ping_regression_ms,
+                max_packet_loss_regression_pct: args.thresholds.max_packet_loss_regression_pct,
+                max_dns_regression_ms: args.thresholds.max_dns_regression_ms,
+                max_download_regression_pct: args.thresholds.max_download_regression_pct,
+                max_upload_regression_pct: args.thresholds.max_upload_regression_pct,
             };
 
             Ok(BaselineCommandOutput::Check {
@@ -206,6 +231,26 @@ fn build_baseline_output(args: BaselineArgs) -> Result<BaselineCommandOutput> {
                 json: args.json,
             })
         }
+    }
+}
+
+fn thresholds_from_args(args: &BaselineThresholdArgs) -> BaselineThresholds {
+    BaselineThresholds {
+        max_ping_regression_ms: args.max_ping_regression_ms,
+        max_packet_loss_regression_pct: args.max_packet_loss_regression_pct,
+        max_dns_regression_ms: args.max_dns_regression_ms,
+        max_download_regression_pct: args.max_download_regression_pct,
+        max_upload_regression_pct: args.max_upload_regression_pct,
+    }
+}
+
+fn default_thresholds() -> BaselineThresholds {
+    BaselineThresholds {
+        max_ping_regression_ms: 20.0,
+        max_packet_loss_regression_pct: 2.0,
+        max_dns_regression_ms: 20.0,
+        max_download_regression_pct: 25.0,
+        max_upload_regression_pct: 25.0,
     }
 }
 
@@ -280,6 +325,10 @@ fn print_output(output: &Result<RunOutput, anyhow::Error>, json: bool) -> Result
             if let Some(comparison) = &output.comparison {
                 println!("Comparison");
                 println!("{}", format_comparison(comparison));
+            }
+            if let Some(evaluation) = &output.baseline_evaluation {
+                println!("Baseline");
+                println!("{}", format_baseline_evaluation(evaluation));
             }
         }
         Err(error) => eprintln!("Probe failed: {error}"),
