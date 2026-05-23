@@ -53,6 +53,12 @@ Launch the terminal dashboard:
 pantheon-probe tui -t 1.1.1.1 --interval 30
 ```
 
+Smoke-test terminal dashboard startup without entering the interactive UI:
+
+```sh
+pantheon-probe tui -t 1.1.1.1 --smoke
+```
+
 Show available throughput providers and profiles:
 
 ```sh
@@ -168,6 +174,19 @@ PANTHEON_PROBE_HOME=/path/to/data pantheon-probe history
 - When multiple endpoint candidates are available, PantheonProbe checks
   endpoint availability first and runs throughput against the lowest-latency
   healthy endpoint.
+
+## Validation
+
+Before a release, run:
+
+```sh
+cargo fmt --check
+cargo test --locked --all-targets
+cargo clippy --all-targets --all-features -- -D warnings
+cargo audit --no-fetch --deny warnings
+cargo package --locked
+cargo publish --locked --dry-run
+```
 
 ## Issues
 
