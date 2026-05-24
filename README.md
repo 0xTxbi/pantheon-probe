@@ -53,6 +53,16 @@ Launch the terminal dashboard:
 pantheon-probe tui -t 1.1.1.1 --interval 30
 ```
 
+The dashboard includes KPI cards, overview/detail/history views, recent-run
+context, trend summaries, and keyboard controls:
+
+- `tab`: cycle views
+- `1`: overview
+- `2`: full report
+- `3`: history and trend
+- `r`: refresh immediately
+- `q`: quit
+
 Smoke-test terminal dashboard startup without entering the interactive UI:
 
 ```sh
