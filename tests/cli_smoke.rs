@@ -152,7 +152,8 @@ fn providers_and_tui_smoke_work() {
 
     let tui = assert_success(run_command(&home, &["tui", "-t", "1.1.1.1", "--smoke"]));
     assert!(tui.contains("Starting PantheonProbe TUI"));
-    assert!(tui.contains("Views: 1 overview | 2 details | 3 history"));
+    assert!(tui.contains("Views: 1 overview | 2 details | 3 history | 4 controls"));
+    assert!(tui.contains("Controls: space pause/resume | ? help | +/- interval"));
 }
 
 #[test]

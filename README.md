@@ -60,6 +60,11 @@ context, trend summaries, and keyboard controls:
 - `1`: overview
 - `2`: full report
 - `3`: history and trend
+- `4`: controls and runtime config
+- `space`: pause or resume auto-refresh
+- `?` or `h`: toggle help overlay
+- `+` or `=`: increase refresh interval
+- `-` or `_`: decrease refresh interval
 - `r`: refresh immediately
 - `q`: quit
 

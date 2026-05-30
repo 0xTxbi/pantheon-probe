@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Row, Table, Wrap},
     Frame, Terminal,
 };
 
@@ -23,9 +23,12 @@ use crate::storage::{
 };
 use crate::version;
 
+const MIN_INTERVAL_SECONDS: u64 = 1;
+const MAX_INTERVAL_SECONDS: u64 = 3_600;
+
 pub async fn run_tui(options: ProbeOptions, interval_seconds: u64) -> Result<()> {
     let mut terminal = setup_terminal()?;
-    let mut state = TuiState::new(options.target.clone(), interval_seconds);
+    let mut state = TuiState::new(&options, interval_seconds);
 
     loop {
         state.status = "Collecting measurements...".to_string();
@@ -42,9 +45,7 @@ pub async fn run_tui(options: ProbeOptions, interval_seconds: u64) -> Result<()>
                 state.trend = summarize_trend(&options.target, 5)?;
                 state.error = None;
                 state.refresh_count += 1;
-                state.status =
-                    "q quit | r refresh | tab next view | 1 overview | 2 details | 3 history"
-                        .to_string();
+                state.status = controls_status(&state);
             }
             Err(error) => {
                 state.error = Some(error.to_string());
@@ -52,7 +53,7 @@ pub async fn run_tui(options: ProbeOptions, interval_seconds: u64) -> Result<()>
             }
         }
 
-        let wait_until = Instant::now() + Duration::from_secs(interval_seconds);
+        let wait_started_at = Instant::now();
         loop {
             draw(&mut terminal, &state)?;
 
@@ -60,23 +61,21 @@ pub async fn run_tui(options: ProbeOptions, interval_seconds: u64) -> Result<()>
                 let input = event::read()?;
                 if let Event::Key(key) = input {
                     if key.kind == KeyEventKind::Press {
-                        match key.code {
-                            KeyCode::Char('q') => {
+                        match handle_key(&mut state, key.code) {
+                            TuiAction::Quit => {
                                 restore_terminal(&mut terminal)?;
                                 return Ok(());
                             }
-                            KeyCode::Char('r') => break,
-                            KeyCode::Char('1') => state.view = TuiView::Overview,
-                            KeyCode::Char('2') => state.view = TuiView::Details,
-                            KeyCode::Char('3') => state.view = TuiView::History,
-                            KeyCode::Tab => state.view = state.view.next(),
-                            _ => {}
+                            TuiAction::Refresh => break,
+                            TuiAction::Continue => {}
                         }
                     }
                 }
             }
 
-            if Instant::now() >= wait_until {
+            if !state.paused
+                && wait_started_at.elapsed() >= Duration::from_secs(state.interval_seconds)
+            {
                 break;
             }
         }
@@ -84,11 +83,12 @@ pub async fn run_tui(options: ProbeOptions, interval_seconds: u64) -> Result<()>
 }
 
 pub fn smoke_tui(options: &ProbeOptions, interval_seconds: u64) -> Result<String> {
-    let state = TuiState::new(options.target.clone(), interval_seconds);
+    let state = TuiState::new(options, interval_seconds);
     let snapshot = format_tui_snapshot(&state);
 
     if !snapshot.contains("Starting PantheonProbe TUI")
-        || !snapshot.contains("Views: 1 overview | 2 details | 3 history")
+        || !snapshot.contains("Views: 1 overview | 2 details | 3 history | 4 controls")
+        || !snapshot.contains("Controls: space pause/resume | ? help | +/- interval")
     {
         anyhow::bail!("tui smoke snapshot did not include expected dashboard chrome");
     }
@@ -96,11 +96,12 @@ pub fn smoke_tui(options: &ProbeOptions, interval_seconds: u64) -> Result<String
     Ok(snapshot)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TuiView {
     Overview,
     Details,
     History,
+    Controls,
 }
 
 impl TuiView {
@@ -108,7 +109,8 @@ impl TuiView {
         match self {
             Self::Overview => Self::Details,
             Self::Details => Self::History,
-            Self::History => Self::Overview,
+            Self::History => Self::Controls,
+            Self::Controls => Self::Overview,
         }
     }
 
@@ -117,15 +119,34 @@ impl TuiView {
             Self::Overview => "overview",
             Self::Details => "details",
             Self::History => "history",
+            Self::Controls => "controls",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiAction {
+    Continue,
+    Refresh,
+    Quit,
+}
+
 struct TuiState {
     target: String,
+    profile: String,
+    provider: String,
+    endpoint: String,
+    samples: u32,
+    bandwidth_runs: u32,
+    warmup_runs: u32,
+    download_streams: u32,
+    upload_streams: u32,
+    transfer_timeout_seconds: u64,
     interval_seconds: u64,
     refresh_count: u64,
     view: TuiView,
+    paused: bool,
+    show_help: bool,
     status: String,
     report: Option<ProbeReport>,
     comparison: Option<RunComparison>,
@@ -138,22 +159,40 @@ fn format_tui_snapshot(state: &TuiState) -> String {
     [
         version::short_banner(&state.target),
         format!(
-            "Refresh every {}s | completed runs: {}",
-            state.interval_seconds, state.refresh_count
+            "Mode: {} | refresh every {}s | completed runs: {}",
+            if state.paused { "paused" } else { "running" },
+            state.interval_seconds,
+            state.refresh_count
         ),
-        "Views: 1 overview | 2 details | 3 history".to_string(),
+        "Views: 1 overview | 2 details | 3 history | 4 controls".to_string(),
+        "Controls: space pause/resume | ? help | +/- interval | r refresh | q quit".to_string(),
         state.status.clone(),
     ]
     .join("\n")
 }
 
 impl TuiState {
-    fn new(target: String, interval_seconds: u64) -> Self {
+    fn new(options: &ProbeOptions, interval_seconds: u64) -> Self {
         Self {
-            target,
-            interval_seconds,
+            target: options.target.clone(),
+            profile: options.profile.to_string(),
+            provider: options.bandwidth.provider.to_string(),
+            endpoint: options
+                .bandwidth
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+            samples: options.samples,
+            bandwidth_runs: options.bandwidth.runs,
+            warmup_runs: options.bandwidth.warmup_runs,
+            download_streams: options.bandwidth.download_streams,
+            upload_streams: options.bandwidth.upload_streams,
+            transfer_timeout_seconds: options.bandwidth.transfer_timeout_seconds,
+            interval_seconds: clamp_interval(interval_seconds),
             refresh_count: 0,
             view: TuiView::Overview,
+            paused: false,
+            show_help: false,
             status: "Starting PantheonProbe TUI...".to_string(),
             report: None,
             comparison: None,
@@ -162,6 +201,69 @@ impl TuiState {
             error: None,
         }
     }
+}
+
+fn handle_key(state: &mut TuiState, code: KeyCode) -> TuiAction {
+    match code {
+        KeyCode::Char('q') => TuiAction::Quit,
+        KeyCode::Char('r') => {
+            state.status = "Manual refresh requested...".to_string();
+            TuiAction::Refresh
+        }
+        KeyCode::Char('1') => {
+            state.view = TuiView::Overview;
+            TuiAction::Continue
+        }
+        KeyCode::Char('2') => {
+            state.view = TuiView::Details;
+            TuiAction::Continue
+        }
+        KeyCode::Char('3') => {
+            state.view = TuiView::History;
+            TuiAction::Continue
+        }
+        KeyCode::Char('4') => {
+            state.view = TuiView::Controls;
+            TuiAction::Continue
+        }
+        KeyCode::Tab => {
+            state.view = state.view.next();
+            TuiAction::Continue
+        }
+        KeyCode::Char(' ') => {
+            state.paused = !state.paused;
+            state.status = controls_status(state);
+            TuiAction::Continue
+        }
+        KeyCode::Char('?') | KeyCode::Char('h') => {
+            state.show_help = !state.show_help;
+            TuiAction::Continue
+        }
+        KeyCode::Esc => {
+            state.show_help = false;
+            TuiAction::Continue
+        }
+        KeyCode::Char('+') | KeyCode::Char('=') => {
+            state.interval_seconds = clamp_interval(state.interval_seconds + 5);
+            state.status = controls_status(state);
+            TuiAction::Continue
+        }
+        KeyCode::Char('-') | KeyCode::Char('_') => {
+            state.interval_seconds = clamp_interval(state.interval_seconds.saturating_sub(5));
+            state.status = controls_status(state);
+            TuiAction::Continue
+        }
+        _ => TuiAction::Continue,
+    }
+}
+
+fn controls_status(state: &TuiState) -> String {
+    let mode = if state.paused { "paused" } else { "running" };
+    format!("{mode} | space pause/resume | ? help | +/- interval | r refresh | q quit")
+}
+
+fn clamp_interval(interval_seconds: u64) -> u64 {
+    interval_seconds.clamp(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -207,8 +309,10 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, state: &TuiState) -> 
                 ),
             ]),
             Line::from(format!(
-                "Refresh every {}s | completed runs: {} | q quit | r refresh | tab next | 1/2/3 views",
-                state.interval_seconds, state.refresh_count
+                "{} | refresh {}s | completed runs: {} | tab next | ? help | 1/2/3/4 views",
+                if state.paused { "paused" } else { "running" },
+                state.interval_seconds,
+                state.refresh_count
             )),
         ])
         .block(styled_block("Command deck", Color::Cyan));
@@ -220,12 +324,17 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, state: &TuiState) -> 
             TuiView::Overview => draw_overview(frame, layout[2], state),
             TuiView::Details => draw_details(frame, layout[2], state),
             TuiView::History => draw_history(frame, layout[2], state),
+            TuiView::Controls => draw_controls(frame, layout[2], state),
         }
 
         let footer = Paragraph::new(Line::from(state.status.clone()))
             .style(Style::default().fg(status_color(state)))
             .block(styled_block("Status", status_color(state)));
         frame.render_widget(footer, layout[3]);
+
+        if state.show_help {
+            draw_help_overlay(frame, frame.area());
+        }
     })?;
 
     Ok(())
@@ -364,6 +473,79 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     frame.render_widget(trend_panel, columns[1]);
 }
 
+fn draw_controls(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(area);
+
+    let controls = vec![
+        Line::from("space  pause or resume auto refresh"),
+        Line::from("r      run a measurement immediately"),
+        Line::from("+ / =  increase refresh interval by 5 seconds"),
+        Line::from("- / _  decrease refresh interval by 5 seconds"),
+        Line::from("? / h  toggle help overlay"),
+        Line::from("esc    close help overlay"),
+        Line::from("tab    cycle views"),
+        Line::from("q      quit"),
+    ];
+    let controls_panel = Paragraph::new(controls)
+        .block(styled_block("Keyboard", Color::Cyan))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(controls_panel, columns[0]);
+
+    let runtime = vec![
+        Line::from(format!("target: {}", state.target)),
+        Line::from(format!("profile: {}", state.profile)),
+        Line::from(format!("provider: {}", state.provider)),
+        Line::from(format!("endpoint: {}", state.endpoint)),
+        Line::from(format!("ping samples: {}", state.samples)),
+        Line::from(format!(
+            "bandwidth runs: {} (+{} warmup)",
+            state.bandwidth_runs, state.warmup_runs
+        )),
+        Line::from(format!(
+            "streams: {} down / {} up",
+            state.download_streams, state.upload_streams
+        )),
+        Line::from(format!(
+            "transfer timeout: {}s",
+            state.transfer_timeout_seconds
+        )),
+        Line::from(format!(
+            "refresh: {}s ({})",
+            state.interval_seconds,
+            if state.paused { "paused" } else { "running" }
+        )),
+    ];
+    let runtime_panel = Paragraph::new(runtime)
+        .block(styled_block("Runtime config", Color::Blue))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(runtime_panel, columns[1]);
+}
+
+fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
+    let popup = centered_rect(72, 12, area);
+    let help = Paragraph::new(vec![
+        Line::from(Span::styled(
+            "PantheonProbe controls",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("space toggles pause/resume, while r runs a measurement immediately."),
+        Line::from("+ and - tune the refresh cadence without restarting the dashboard."),
+        Line::from("tab cycles views, or use 1 overview, 2 details, 3 history, 4 controls."),
+        Line::from("? or h closes this help overlay. esc also closes it. q quits."),
+    ])
+    .block(styled_block("Help", Color::Cyan))
+    .wrap(Wrap { trim: false });
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(help, popup);
+}
+
 fn draw_metric_card(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -490,6 +672,8 @@ fn styled_block(title: &str, color: Color) -> Block<'_> {
 fn status_color(state: &TuiState) -> Color {
     if state.error.is_some() {
         Color::Red
+    } else if state.paused {
+        Color::Blue
     } else if state.report.is_some() {
         Color::Green
     } else {
@@ -507,4 +691,112 @@ fn format_signed(value: Option<f64>, unit: &str) -> String {
     value
         .map(|value| format!("{value:+.2} {unit}"))
         .unwrap_or_else(|| "unavailable".to_string())
+}
+
+fn centered_rect(width_percent: u16, height: u16, area: Rect) -> Rect {
+    let width = area.width.saturating_mul(width_percent).saturating_div(100);
+    let x_margin = area.width.saturating_sub(width) / 2;
+    let height = height.min(area.height);
+    let y_margin = area.height.saturating_sub(height) / 2;
+
+    Rect {
+        x: area.x + x_margin,
+        y: area.y + y_margin,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::{
+        BandwidthConfig, BandwidthEndpoint, BandwidthProviderPreset, MeasurementProfile,
+    };
+
+    fn probe_options() -> ProbeOptions {
+        ProbeOptions {
+            target: "1.1.1.1".to_string(),
+            profile: MeasurementProfile::Standard,
+            samples: 5,
+            bandwidth: BandwidthConfig {
+                provider: BandwidthProviderPreset::Cloudflare,
+                endpoint: None,
+                endpoints: vec![BandwidthEndpoint {
+                    name: "global".to_string(),
+                    download_url: "https://speed.cloudflare.com/__down?bytes=1".to_string(),
+                    upload_url: "https://speed.cloudflare.com/__up".to_string(),
+                }],
+                download_size_bytes: 4_000_000,
+                upload_size_bytes: 1_000_000,
+                runs: 3,
+                warmup_runs: 1,
+                transfer_attempts: 2,
+                transfer_timeout_seconds: 30,
+                download_streams: 2,
+                upload_streams: 2,
+                target_transfer_duration_ms: 2_500,
+                max_download_size_bytes: 32_000_000,
+                max_upload_size_bytes: 8_000_000,
+            },
+        }
+    }
+
+    #[test]
+    fn tab_cycles_through_tui_views() {
+        let mut state = TuiState::new(&probe_options(), 30);
+
+        assert_eq!(state.view, TuiView::Overview);
+        assert_eq!(handle_key(&mut state, KeyCode::Tab), TuiAction::Continue);
+        assert_eq!(state.view, TuiView::Details);
+        assert_eq!(handle_key(&mut state, KeyCode::Tab), TuiAction::Continue);
+        assert_eq!(state.view, TuiView::History);
+        assert_eq!(handle_key(&mut state, KeyCode::Tab), TuiAction::Continue);
+        assert_eq!(state.view, TuiView::Controls);
+        assert_eq!(handle_key(&mut state, KeyCode::Tab), TuiAction::Continue);
+        assert_eq!(state.view, TuiView::Overview);
+    }
+
+    #[test]
+    fn interval_controls_are_clamped() {
+        let mut state = TuiState::new(&probe_options(), 3_599);
+
+        assert_eq!(
+            handle_key(&mut state, KeyCode::Char('+')),
+            TuiAction::Continue
+        );
+        assert_eq!(state.interval_seconds, MAX_INTERVAL_SECONDS);
+        assert_eq!(
+            handle_key(&mut state, KeyCode::Char('-')),
+            TuiAction::Continue
+        );
+        assert_eq!(state.interval_seconds, 3_595);
+
+        state.interval_seconds = 3;
+        assert_eq!(
+            handle_key(&mut state, KeyCode::Char('-')),
+            TuiAction::Continue
+        );
+        assert_eq!(state.interval_seconds, MIN_INTERVAL_SECONDS);
+    }
+
+    #[test]
+    fn pause_and_help_keys_toggle_state() {
+        let mut state = TuiState::new(&probe_options(), 30);
+
+        assert_eq!(
+            handle_key(&mut state, KeyCode::Char(' ')),
+            TuiAction::Continue
+        );
+        assert!(state.paused);
+        assert!(state.status.contains("paused"));
+
+        assert_eq!(
+            handle_key(&mut state, KeyCode::Char('?')),
+            TuiAction::Continue
+        );
+        assert!(state.show_help);
+        assert_eq!(handle_key(&mut state, KeyCode::Esc), TuiAction::Continue);
+        assert!(!state.show_help);
+    }
 }
