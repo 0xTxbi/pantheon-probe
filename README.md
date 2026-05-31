@@ -53,7 +53,8 @@ Launch the terminal dashboard:
 pantheon-probe tui -t 1.1.1.1 --interval 30
 ```
 
-The dashboard includes KPI cards, overview/detail/history views, recent-run
+The dashboard runs probes in the background while keeping keyboard controls
+responsive. It includes KPI cards, overview/detail/history views, recent-run
 context, trend summaries, and keyboard controls:
 
 - `tab`: cycle views
@@ -66,6 +67,7 @@ context, trend summaries, and keyboard controls:
 - `+` or `=`: increase refresh interval
 - `-` or `_`: decrease refresh interval
 - `r`: refresh immediately
+- `c`: cancel the active background probe
 - `q`: quit
 
 Smoke-test terminal dashboard startup without entering the interactive UI:

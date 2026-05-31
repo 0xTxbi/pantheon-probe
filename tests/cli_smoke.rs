@@ -154,6 +154,7 @@ fn providers_and_tui_smoke_work() {
     assert!(tui.contains("Starting PantheonProbe TUI"));
     assert!(tui.contains("Views: 1 overview | 2 details | 3 history | 4 controls"));
     assert!(tui.contains("Controls: space pause/resume | ? help | +/- interval"));
+    assert!(tui.contains("c cancel"));
 }
 
 #[test]

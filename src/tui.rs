@@ -16,7 +16,13 @@ use ratatui::{
     Frame, Terminal,
 };
 
-use crate::probe::{format_report, run_probe_suite, BandwidthSummary, ProbeOptions, ProbeReport};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::probe::{
+    format_report, run_probe_suite_with_progress, BandwidthSummary, ProbeOptions, ProbeReport,
+    ProbeStage,
+};
 use crate::storage::{
     compare_reports, format_comparison, format_history, format_trend, latest_run, list_runs,
     save_run, summarize_trend, RunComparison, StoredRun, TrendSummary,
@@ -29,54 +35,70 @@ const MAX_INTERVAL_SECONDS: u64 = 3_600;
 pub async fn run_tui(options: ProbeOptions, interval_seconds: u64) -> Result<()> {
     let mut terminal = setup_terminal()?;
     let mut state = TuiState::new(&options, interval_seconds);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let mut probe_task: Option<JoinHandle<()>> = None;
+    let mut next_run_id = 1_u64;
+    let mut next_refresh_at = Instant::now();
 
     loop {
-        state.status = "Collecting measurements...".to_string();
-        draw(&mut terminal, &state)?;
-
-        match run_probe_suite(&options).await {
-            Ok(report) => {
-                let comparison = latest_run(&options.target)?
-                    .map(|previous| compare_reports(&previous.report, &report));
-                save_run(&report)?;
-                state.report = Some(report);
-                state.comparison = comparison;
-                state.history = list_runs(Some(&options.target), 5)?;
-                state.trend = summarize_trend(&options.target, 5)?;
-                state.error = None;
-                state.refresh_count += 1;
-                state.status = controls_status(&state);
-            }
-            Err(error) => {
-                state.error = Some(error.to_string());
-                state.status = "Probe run failed. Press r to retry or q to quit.".to_string();
+        while let Ok(event) = events_rx.try_recv() {
+            if apply_probe_event(&mut state, event)? {
+                probe_task = None;
+                next_refresh_at = Instant::now() + Duration::from_secs(state.interval_seconds);
             }
         }
 
-        let wait_started_at = Instant::now();
-        loop {
-            draw(&mut terminal, &state)?;
+        if !state.active_probe && !state.paused && Instant::now() >= next_refresh_at {
+            probe_task = Some(spawn_probe_run(
+                next_run_id,
+                options.clone(),
+                events_tx.clone(),
+            ));
+            state.start_probe(next_run_id);
+            next_run_id += 1;
+        }
 
-            if event::poll(Duration::from_millis(200))? {
-                let input = event::read()?;
-                if let Event::Key(key) = input {
-                    if key.kind == KeyEventKind::Press {
-                        match handle_key(&mut state, key.code) {
-                            TuiAction::Quit => {
-                                restore_terminal(&mut terminal)?;
-                                return Ok(());
+        draw(&mut terminal, &state)?;
+
+        if event::poll(Duration::from_millis(200))? {
+            let input = event::read()?;
+            if let Event::Key(key) = input {
+                if key.kind == KeyEventKind::Press {
+                    match handle_key(&mut state, key.code) {
+                        TuiAction::Quit => {
+                            if let Some(task) = probe_task.take() {
+                                task.abort();
                             }
-                            TuiAction::Refresh => break,
-                            TuiAction::Continue => {}
+                            restore_terminal(&mut terminal)?;
+                            return Ok(());
                         }
+                        TuiAction::Refresh => {
+                            if state.active_probe {
+                                state.status = "Probe already running. Press c to cancel it first."
+                                    .to_string();
+                            } else {
+                                probe_task = Some(spawn_probe_run(
+                                    next_run_id,
+                                    options.clone(),
+                                    events_tx.clone(),
+                                ));
+                                state.start_probe(next_run_id);
+                                next_run_id += 1;
+                            }
+                        }
+                        TuiAction::Cancel => {
+                            if let Some(task) = probe_task.take() {
+                                task.abort();
+                                state.cancel_probe();
+                                next_refresh_at =
+                                    Instant::now() + Duration::from_secs(state.interval_seconds);
+                            } else {
+                                state.status = "No active probe to cancel.".to_string();
+                            }
+                        }
+                        TuiAction::Continue => {}
                     }
                 }
-            }
-
-            if !state.paused
-                && wait_started_at.elapsed() >= Duration::from_secs(state.interval_seconds)
-            {
-                break;
             }
         }
     }
@@ -89,6 +111,7 @@ pub fn smoke_tui(options: &ProbeOptions, interval_seconds: u64) -> Result<String
     if !snapshot.contains("Starting PantheonProbe TUI")
         || !snapshot.contains("Views: 1 overview | 2 details | 3 history | 4 controls")
         || !snapshot.contains("Controls: space pause/resume | ? help | +/- interval")
+        || !snapshot.contains("c cancel")
     {
         anyhow::bail!("tui smoke snapshot did not include expected dashboard chrome");
     }
@@ -127,8 +150,20 @@ impl TuiView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TuiAction {
     Continue,
+    Cancel,
     Refresh,
     Quit,
+}
+
+enum TuiProbeEvent {
+    Stage {
+        run_id: u64,
+        stage: ProbeStage,
+    },
+    Complete {
+        run_id: u64,
+        result: Box<std::result::Result<ProbeReport, String>>,
+    },
 }
 
 struct TuiState {
@@ -147,6 +182,10 @@ struct TuiState {
     view: TuiView,
     paused: bool,
     show_help: bool,
+    active_probe: bool,
+    active_run_id: Option<u64>,
+    current_stage: Option<ProbeStage>,
+    stage_log: Vec<ProbeStage>,
     status: String,
     report: Option<ProbeReport>,
     comparison: Option<RunComparison>,
@@ -165,7 +204,8 @@ fn format_tui_snapshot(state: &TuiState) -> String {
             state.refresh_count
         ),
         "Views: 1 overview | 2 details | 3 history | 4 controls".to_string(),
-        "Controls: space pause/resume | ? help | +/- interval | r refresh | q quit".to_string(),
+        "Controls: space pause/resume | ? help | +/- interval | r refresh | c cancel | q quit"
+            .to_string(),
         state.status.clone(),
     ]
     .join("\n")
@@ -193,6 +233,10 @@ impl TuiState {
             view: TuiView::Overview,
             paused: false,
             show_help: false,
+            active_probe: false,
+            active_run_id: None,
+            current_stage: None,
+            stage_log: Vec::new(),
             status: "Starting PantheonProbe TUI...".to_string(),
             report: None,
             comparison: None,
@@ -200,6 +244,22 @@ impl TuiState {
             trend: None,
             error: None,
         }
+    }
+
+    fn start_probe(&mut self, run_id: u64) {
+        self.active_probe = true;
+        self.active_run_id = Some(run_id);
+        self.current_stage = Some(ProbeStage::Starting);
+        self.stage_log.clear();
+        self.error = None;
+        self.status = "Probe running in background. Press c to cancel.".to_string();
+    }
+
+    fn cancel_probe(&mut self) {
+        self.active_probe = false;
+        self.active_run_id = None;
+        self.current_stage = None;
+        self.status = "Probe cancelled. Press r to start a fresh run.".to_string();
     }
 }
 
@@ -210,6 +270,7 @@ fn handle_key(state: &mut TuiState, code: KeyCode) -> TuiAction {
             state.status = "Manual refresh requested...".to_string();
             TuiAction::Refresh
         }
+        KeyCode::Char('c') => TuiAction::Cancel,
         KeyCode::Char('1') => {
             state.view = TuiView::Overview;
             TuiAction::Continue
@@ -259,11 +320,76 @@ fn handle_key(state: &mut TuiState, code: KeyCode) -> TuiAction {
 
 fn controls_status(state: &TuiState) -> String {
     let mode = if state.paused { "paused" } else { "running" };
-    format!("{mode} | space pause/resume | ? help | +/- interval | r refresh | q quit")
+    format!("{mode} | space pause/resume | ? help | +/- interval | r refresh | c cancel | q quit")
 }
 
 fn clamp_interval(interval_seconds: u64) -> u64 {
     interval_seconds.clamp(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
+}
+
+fn spawn_probe_run(
+    run_id: u64,
+    options: ProbeOptions,
+    events: mpsc::UnboundedSender<TuiProbeEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let progress_events = events.clone();
+        let result = run_probe_suite_with_progress(&options, move |stage| {
+            let _ = progress_events.send(TuiProbeEvent::Stage { run_id, stage });
+        })
+        .await
+        .map_err(|error| error.to_string());
+
+        let _ = events.send(TuiProbeEvent::Complete {
+            run_id,
+            result: Box::new(result),
+        });
+    })
+}
+
+fn apply_probe_event(state: &mut TuiState, event: TuiProbeEvent) -> Result<bool> {
+    match event {
+        TuiProbeEvent::Stage { run_id, stage } => {
+            if state.active_run_id == Some(run_id) {
+                state.current_stage = Some(stage);
+                if !state.stage_log.contains(&stage) {
+                    state.stage_log.push(stage);
+                }
+                state.status = format!("{}: {}", stage.label(), stage.detail());
+            }
+            Ok(false)
+        }
+        TuiProbeEvent::Complete { run_id, result } => {
+            if state.active_run_id != Some(run_id) {
+                return Ok(false);
+            }
+
+            state.active_probe = false;
+            state.active_run_id = None;
+            state.current_stage = Some(ProbeStage::Complete);
+
+            match *result {
+                Ok(report) => {
+                    let comparison = latest_run(&state.target)?
+                        .map(|previous| compare_reports(&previous.report, &report));
+                    save_run(&report)?;
+                    state.report = Some(report);
+                    state.comparison = comparison;
+                    state.history = list_runs(Some(&state.target), 5)?;
+                    state.trend = summarize_trend(&state.target, 5)?;
+                    state.error = None;
+                    state.refresh_count += 1;
+                    state.status = controls_status(state);
+                }
+                Err(error) => {
+                    state.error = Some(error);
+                    state.status = "Probe run failed. Press r to retry or q to quit.".to_string();
+                }
+            }
+
+            Ok(true)
+        }
+    }
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -310,7 +436,7 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, state: &TuiState) -> 
             ]),
             Line::from(format!(
                 "{} | refresh {}s | completed runs: {} | tab next | ? help | 1/2/3/4 views",
-                if state.paused { "paused" } else { "running" },
+                mode_label(state),
                 state.interval_seconds,
                 state.refresh_count
             )),
@@ -394,6 +520,7 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     let left = match (&state.report, &state.error) {
         (_, Some(error)) => format!("Probe error\n\n{error}"),
+        (_, None) if state.active_probe => format_live_probe(state),
         (Some(report), None) => format_overview(report, state.comparison.as_ref()),
         (None, None) => "Waiting for first probe run...\n\nThe dashboard will populate latency, DNS, bandwidth, trend, and history after the first refresh.".to_string(),
     };
@@ -482,6 +609,7 @@ fn draw_controls(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let controls = vec![
         Line::from("space  pause or resume auto refresh"),
         Line::from("r      run a measurement immediately"),
+        Line::from("c      cancel the active background probe"),
         Line::from("+ / =  increase refresh interval by 5 seconds"),
         Line::from("- / _  decrease refresh interval by 5 seconds"),
         Line::from("? / h  toggle help overlay"),
@@ -515,7 +643,7 @@ fn draw_controls(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Line::from(format!(
             "refresh: {}s ({})",
             state.interval_seconds,
-            if state.paused { "paused" } else { "running" }
+            mode_label(state)
         )),
     ];
     let runtime_panel = Paragraph::new(runtime)
@@ -534,7 +662,8 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from("space toggles pause/resume, while r runs a measurement immediately."),
+        Line::from("space toggles pause/resume, while r starts a measurement immediately."),
+        Line::from("c cancels an active background probe without closing the dashboard."),
         Line::from("+ and - tune the refresh cadence without restarting the dashboard."),
         Line::from("tab cycles views, or use 1 overview, 2 details, 3 history, 4 controls."),
         Line::from("? or h closes this help overlay. esc also closes it. q quits."),
@@ -609,8 +738,39 @@ fn format_overview(report: &ProbeReport, comparison: Option<&RunComparison>) -> 
     lines.join("\n")
 }
 
+fn format_live_probe(state: &TuiState) -> String {
+    let mut lines = vec![
+        format!("target: {}", state.target),
+        format!("profile: {} | samples: {}", state.profile, state.samples),
+        "probe is running in the background; controls remain active".to_string(),
+    ];
+
+    if let Some(stage) = state.current_stage {
+        lines.push(String::new());
+        lines.push(format!("current stage: {}", stage.label()));
+        lines.push(stage.detail().to_string());
+    }
+
+    if !state.stage_log.is_empty() {
+        lines.push(String::new());
+        lines.push("stages seen".to_string());
+        lines.extend(
+            state
+                .stage_log
+                .iter()
+                .map(|stage| format!("- {}", stage.label())),
+        );
+    }
+
+    lines.join("\n")
+}
+
 fn format_context_panel(state: &TuiState) -> String {
     let mut sections = Vec::new();
+
+    if state.active_probe {
+        sections.push(format_probe_progress(state));
+    }
 
     if let Some(trend) = &state.trend {
         sections.push(format_trend(trend));
@@ -629,6 +789,25 @@ fn format_context_panel(state: &TuiState) -> String {
     }
 
     sections.join("\n\n")
+}
+
+fn format_probe_progress(state: &TuiState) -> String {
+    let stage = state
+        .current_stage
+        .map(|stage| format!("{}: {}", stage.label(), stage.detail()))
+        .unwrap_or_else(|| "starting: Preparing probe suite".to_string());
+    let seen = if state.stage_log.is_empty() {
+        "none yet".to_string()
+    } else {
+        state
+            .stage_log
+            .iter()
+            .map(|stage| stage.label())
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    };
+
+    format!("Live probe\ncurrent: {stage}\nseen: {seen}")
 }
 
 fn metric_values(report: Option<&ProbeReport>) -> (String, String, String, String) {
@@ -659,6 +838,16 @@ fn format_bandwidth_line(bandwidth: Option<&BandwidthSummary>) -> String {
         .unwrap_or_else(|| "bandwidth: unavailable".to_string())
 }
 
+fn mode_label(state: &TuiState) -> &'static str {
+    if state.active_probe {
+        "probing"
+    } else if state.paused {
+        "paused"
+    } else {
+        "running"
+    }
+}
+
 fn styled_block(title: &str, color: Color) -> Block<'_> {
     Block::default()
         .borders(Borders::ALL)
@@ -672,6 +861,8 @@ fn styled_block(title: &str, color: Color) -> Block<'_> {
 fn status_color(state: &TuiState) -> Color {
     if state.error.is_some() {
         Color::Red
+    } else if state.active_probe {
+        Color::Cyan
     } else if state.paused {
         Color::Blue
     } else if state.report.is_some() {
@@ -798,5 +989,57 @@ mod tests {
         assert!(state.show_help);
         assert_eq!(handle_key(&mut state, KeyCode::Esc), TuiAction::Continue);
         assert!(!state.show_help);
+    }
+
+    #[test]
+    fn probe_stage_events_update_live_state() {
+        let mut state = TuiState::new(&probe_options(), 30);
+        state.start_probe(7);
+
+        let completed = apply_probe_event(
+            &mut state,
+            TuiProbeEvent::Stage {
+                run_id: 7,
+                stage: ProbeStage::Dns,
+            },
+        )
+        .expect("stage event should apply");
+
+        assert!(!completed);
+        assert!(state.active_probe);
+        assert_eq!(state.current_stage, Some(ProbeStage::Dns));
+        assert_eq!(state.stage_log, vec![ProbeStage::Dns]);
+        assert!(state.status.contains("Resolving target addresses"));
+    }
+
+    #[test]
+    fn stale_probe_events_are_ignored() {
+        let mut state = TuiState::new(&probe_options(), 30);
+        state.start_probe(7);
+
+        let completed = apply_probe_event(
+            &mut state,
+            TuiProbeEvent::Stage {
+                run_id: 8,
+                stage: ProbeStage::BandwidthDownload,
+            },
+        )
+        .expect("stale stage event should be harmless");
+
+        assert!(!completed);
+        assert_eq!(state.current_stage, Some(ProbeStage::Starting));
+        assert!(state.stage_log.is_empty());
+    }
+
+    #[test]
+    fn cancel_clears_active_probe_state() {
+        let mut state = TuiState::new(&probe_options(), 30);
+        state.start_probe(7);
+        state.cancel_probe();
+
+        assert!(!state.active_probe);
+        assert_eq!(state.active_run_id, None);
+        assert_eq!(state.current_stage, None);
+        assert!(state.status.contains("cancelled"));
     }
 }

@@ -515,10 +515,70 @@ pub struct TransferSample {
     pub streams: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeStage {
+    Starting,
+    Ping,
+    Dns,
+    BandwidthEndpoint,
+    BandwidthWarmup,
+    BandwidthCalibration,
+    BandwidthDownload,
+    BandwidthUpload,
+    BandwidthSummary,
+    Complete,
+}
+
+impl ProbeStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ping => "latency",
+            Self::Dns => "dns",
+            Self::BandwidthEndpoint => "endpoint",
+            Self::BandwidthWarmup => "warmup",
+            Self::BandwidthCalibration => "calibration",
+            Self::BandwidthDownload => "download",
+            Self::BandwidthUpload => "upload",
+            Self::BandwidthSummary => "summary",
+            Self::Complete => "complete",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Starting => "Preparing probe suite",
+            Self::Ping => "Measuring latency, packet loss, and jitter",
+            Self::Dns => "Resolving target addresses",
+            Self::BandwidthEndpoint => "Selecting the healthiest throughput endpoint",
+            Self::BandwidthWarmup => "Running transfer warmup samples",
+            Self::BandwidthCalibration => "Calibrating transfer sizes",
+            Self::BandwidthDownload => "Measuring download throughput",
+            Self::BandwidthUpload => "Measuring upload throughput",
+            Self::BandwidthSummary => "Aggregating bandwidth statistics",
+            Self::Complete => "Probe suite complete",
+        }
+    }
+}
+
 pub async fn run_probe_suite(options: &ProbeOptions) -> Result<ProbeReport> {
+    run_probe_suite_with_progress(options, |_| {}).await
+}
+
+pub async fn run_probe_suite_with_progress<F>(
+    options: &ProbeOptions,
+    mut progress: F,
+) -> Result<ProbeReport>
+where
+    F: FnMut(ProbeStage) + Send,
+{
+    progress(ProbeStage::Starting);
+    progress(ProbeStage::Ping);
     let ping_result = measure_ping(&options.target, options.samples);
+    progress(ProbeStage::Dns);
     let dns_result = measure_dns(&options.target);
-    let bandwidth_result = measure_bandwidth(&options.bandwidth).await;
+    let bandwidth_result = measure_bandwidth_with_progress(&options.bandwidth, &mut progress).await;
+    progress(ProbeStage::Complete);
 
     Ok(ProbeReport {
         target: options.target.clone(),
@@ -801,13 +861,20 @@ fn measure_dns(target: &str) -> Result<DnsSummary> {
     })
 }
 
-async fn measure_bandwidth(config: &BandwidthConfig) -> Result<BandwidthSummary> {
+async fn measure_bandwidth_with_progress<F>(
+    config: &BandwidthConfig,
+    progress: &mut F,
+) -> Result<BandwidthSummary>
+where
+    F: FnMut(ProbeStage),
+{
     let client = Client::builder()
         .timeout(Duration::from_secs(config.transfer_timeout_seconds))
         .user_agent(concat!("pantheon-probe/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to build HTTP client for bandwidth probe")?;
 
+    progress(ProbeStage::BandwidthEndpoint);
     let selected = select_bandwidth_endpoint(&client, config).await?;
     let bandwidth_started = Instant::now();
     let runs = config.runs.max(1);
@@ -819,6 +886,7 @@ async fn measure_bandwidth(config: &BandwidthConfig) -> Result<BandwidthSummary>
     let mut warmup_upload_runs = Vec::with_capacity(config.warmup_runs as usize);
 
     for _ in 0..config.warmup_runs {
+        progress(ProbeStage::BandwidthWarmup);
         warmup_download_runs.push(
             download_sample_with_retries(
                 &client,
@@ -850,6 +918,7 @@ async fn measure_bandwidth(config: &BandwidthConfig) -> Result<BandwidthSummary>
         );
     }
 
+    progress(ProbeStage::BandwidthCalibration);
     let calibrated_download_size_bytes = calibrate_transfer_size(
         &warmup_download_runs,
         config.download_size_bytes,
@@ -864,6 +933,7 @@ async fn measure_bandwidth(config: &BandwidthConfig) -> Result<BandwidthSummary>
     );
 
     for _ in 0..runs {
+        progress(ProbeStage::BandwidthDownload);
         download_runs.push(
             download_sample_with_retries(
                 &client,
@@ -880,6 +950,7 @@ async fn measure_bandwidth(config: &BandwidthConfig) -> Result<BandwidthSummary>
                 )
             })?,
         );
+        progress(ProbeStage::BandwidthUpload);
         upload_runs.push(
             upload_sample_with_retries(
                 &client,
@@ -898,6 +969,7 @@ async fn measure_bandwidth(config: &BandwidthConfig) -> Result<BandwidthSummary>
         );
     }
 
+    progress(ProbeStage::BandwidthSummary);
     let download_values: Vec<f64> = download_runs.iter().map(|sample| sample.mbps).collect();
     let upload_values: Vec<f64> = upload_runs.iter().map(|sample| sample.mbps).collect();
     let download = calculate_stats(&download_values).context("failed to derive download stats")?;
