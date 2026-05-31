@@ -162,7 +162,7 @@ enum TuiProbeEvent {
     },
     Complete {
         run_id: u64,
-        result: std::result::Result<ProbeReport, String>,
+        result: Box<std::result::Result<ProbeReport, String>>,
     },
 }
 
@@ -340,7 +340,10 @@ fn spawn_probe_run(
         .await
         .map_err(|error| error.to_string());
 
-        let _ = events.send(TuiProbeEvent::Complete { run_id, result });
+        let _ = events.send(TuiProbeEvent::Complete {
+            run_id,
+            result: Box::new(result),
+        });
     })
 }
 
@@ -365,7 +368,7 @@ fn apply_probe_event(state: &mut TuiState, event: TuiProbeEvent) -> Result<bool>
             state.active_run_id = None;
             state.current_stage = Some(ProbeStage::Complete);
 
-            match result {
+            match *result {
                 Ok(report) => {
                     let comparison = latest_run(&state.target)?
                         .map(|previous| compare_reports(&previous.report, &report));
