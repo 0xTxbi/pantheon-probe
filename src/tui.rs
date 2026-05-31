@@ -111,6 +111,7 @@ pub fn smoke_tui(options: &ProbeOptions, interval_seconds: u64) -> Result<String
     if !snapshot.contains("Starting PantheonProbe TUI")
         || !snapshot.contains("Views: 1 overview | 2 details | 3 history | 4 controls")
         || !snapshot.contains("Controls: space pause/resume | ? help | +/- interval")
+        || !snapshot.contains("c cancel")
     {
         anyhow::bail!("tui smoke snapshot did not include expected dashboard chrome");
     }
